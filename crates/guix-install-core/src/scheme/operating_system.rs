@@ -78,6 +78,10 @@ fn render_use_modules(config: &SystemConfig) -> String {
         InstallMode::Guix => {
             lines.push("(use-modules (gnu))".into());
             lines.push("(use-service-modules networking ssh desktop)".into());
+            if config.ssh_key.is_some() {
+                // plain-file for the authorized key.
+                lines.push("(use-modules (guix gexp))".into());
+            }
         }
         InstallMode::Nonguix => {
             lines.push("(use-modules (gnu))".into());
@@ -91,7 +95,7 @@ fn render_use_modules(config: &SystemConfig) -> String {
             // channel, make-channel-introduction, openpgp-fingerprint,
             // %default-channels.
             lines.push("(use-modules (guix channels))".into());
-            // plain-file for the substitute key.
+            // plain-file for the substitute key and the authorized key.
             lines.push("(use-modules (guix gexp))".into());
             // current-profile, package, direct-store-path?, the build systems
             // and %system for %nonguix-guix.
@@ -106,6 +110,10 @@ fn render_use_modules(config: &SystemConfig) -> String {
         InstallMode::Panther => {
             lines.push("(use-modules (gnu))".into());
             lines.push("(use-service-modules networking ssh desktop)".into());
+            if config.ssh_key.is_some() {
+                // plain-file for the authorized key.
+                lines.push("(use-modules (guix gexp))".into());
+            }
             lines.push("(use-modules (px system os))".into());
         }
         InstallMode::Enterprise { .. } => unreachable!(),
@@ -140,7 +148,7 @@ fn render_os_form(config: &SystemConfig) -> String {
         parts.push(String::new());
         parts.push("  (kernel linux)".into());
         parts.push("  (initrd microcode-initrd)".into());
-        parts.push("  (firmware (list linux-firmware))".into());
+        parts.push("  (firmware (cons linux-firmware %base-firmware))".into());
     }
 
     if config.encryption.is_some() {
@@ -418,7 +426,7 @@ fn render_nonguix_services(config: &SystemConfig) -> String {
 
     service_list.extend(config.desktop.as_ref().and_then(desktop_service));
 
-    service_list.push("(service openssh-service-type)".into());
+    service_list.push(openssh_service(config));
 
     let svcs = service_list
         .iter()
@@ -459,7 +467,7 @@ fn render_panther_services(config: &SystemConfig) -> String {
     if config.desktop.is_none() {
         service_list.push("(service dhcpcd-service-type)".into());
     }
-    service_list.push("(service openssh-service-type)".into());
+    service_list.push(openssh_service(config));
 
     service_list.extend(config.desktop.as_ref().and_then(desktop_service));
 
@@ -495,7 +503,7 @@ fn render_standard_services(config: &SystemConfig) -> String {
 
     service_list.extend(config.desktop.as_ref().and_then(desktop_service));
 
-    service_list.push("(service openssh-service-type)".into());
+    service_list.push(openssh_service(config));
 
     let svcs = service_list
         .iter()
@@ -508,6 +516,20 @@ fn render_standard_services(config: &SystemConfig) -> String {
          {svcs})\n\
          \x20                   {base}))"
     )
+}
+
+/// The SSH key logs in as the primary user, not root.
+fn openssh_service(config: &SystemConfig) -> String {
+    match (&config.ssh_key, config.users.first()) {
+        (Some(key), Some(user)) => format!(
+            "(service openssh-service-type \
+             (openssh-configuration \
+             (authorized-keys `((\"{name}\" ,(plain-file \"{name}.pub\" \"{key}\\n\"))))))",
+            name = user.name,
+            key = escape_scheme_string(key.trim()),
+        ),
+        _ => "(service openssh-service-type)".into(),
+    }
 }
 
 /// Window managers have no service type; they come in via `desktop_packages`.

@@ -127,7 +127,7 @@ fn nonguix_efi_plain_ext4_xfce() {
     assert_scheme_structure(&output);
     assert!(output.contains("(kernel linux)"));
     assert!(output.contains("(initrd microcode-initrd)"));
-    assert!(output.contains("(firmware (list linux-firmware))"));
+    assert!(output.contains("(firmware (cons linux-firmware %base-firmware))"));
     assert!(output.contains("(nongnu packages linux)"));
     assert!(output.contains("(nongnu system linux-initrd)"));
     assert!(output.contains("grub-efi-bootloader"));
@@ -214,6 +214,39 @@ fn guix_bios_luks_ext4_headless() {
     assert!(output.contains("/dev/mapper/cryptroot"));
     assert!(output.contains("%base-services"));
     assert!(!output.contains("/boot/efi"));
+}
+
+// --- SSH key ---
+
+#[test]
+fn ssh_key_authorizes_primary_user() {
+    for mode in [
+        InstallMode::Guix,
+        InstallMode::Nonguix,
+        InstallMode::Panther,
+    ] {
+        for desktop in [None, Some(DesktopEnvironment::Gnome)] {
+            let mut config = base_config();
+            config.mode = mode.clone();
+            config.desktop = desktop;
+            config.ssh_key = Some(r#"ssh-ed25519 AAAA me@"home"\1"#.into());
+
+            let output = render_operating_system(&config);
+            assert_scheme_structure(&output);
+            assert!(output.contains(
+                r#"(authorized-keys `(("testuser" ,(plain-file "testuser.pub" "ssh-ed25519 AAAA me@\"home\"\\1\n"))))"#
+            ), "{output}");
+            assert_eq!(output.matches("(use-modules (guix gexp))").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn no_ssh_key_keeps_default_openssh() {
+    let output = render_operating_system(&base_config());
+    assert!(output.contains("(service openssh-service-type)"));
+    assert!(!output.contains("authorized-keys"));
+    assert!(!output.contains("(guix gexp)"));
 }
 
 // --- Enterprise returns empty ---

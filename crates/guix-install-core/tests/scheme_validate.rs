@@ -193,6 +193,31 @@ fn panther_efi_btrfs_luks_gnome() {
     validate(&c);
 }
 
+fn validate_ssh_key(mode: InstallMode) {
+    let mut c = base_config();
+    c.mode = mode;
+    c.ssh_key = Some(r#"ssh-ed25519 AAAA me@"home"\1"#.into());
+    validate(&c);
+}
+
+#[test]
+#[ignore = "requires guix"]
+fn guix_ssh_key() {
+    validate_ssh_key(InstallMode::Guix);
+}
+
+#[test]
+#[ignore = "requires guix; first run pulls nonguix channel"]
+fn nonguix_ssh_key() {
+    validate_ssh_key(InstallMode::Nonguix);
+}
+
+#[test]
+#[ignore = "requires guix; first run pulls panther channel"]
+fn panther_ssh_key() {
+    validate_ssh_key(InstallMode::Panther);
+}
+
 fn validate_all_desktops(mode: InstallMode) {
     for de in [
         DesktopEnvironment::Gnome,

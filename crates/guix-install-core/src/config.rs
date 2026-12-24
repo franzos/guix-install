@@ -239,6 +239,9 @@ pub fn validate_ssh_public_key(key: &str) -> Result<(), String> {
     use base64::Engine;
 
     let line = key.trim();
+    if line.contains(['\n', '\r']) {
+        return Err("ssh key must be a single line".into());
+    }
     let mut parts = line.split_whitespace();
     let prefix = parts.next().ok_or("ssh key is empty")?;
     let body_b64 = parts.next().ok_or("ssh key is missing the key body")?;
@@ -320,6 +323,13 @@ mod tests {
     fn ssh_key_valid_with_comment() {
         let key = format!("{} user@host", make_key("ssh-rsa", &[0u8; 256]));
         assert!(validate_ssh_public_key(&key).is_ok());
+    }
+
+    #[test]
+    fn ssh_key_multiple_lines_rejected() {
+        let key = make_key("ssh-ed25519", &[0u8; 32]);
+        assert!(validate_ssh_public_key(&format!("{key}\n{key}")).is_err());
+        assert!(validate_ssh_public_key(&format!("{key}\n")).is_ok());
     }
 
     #[test]

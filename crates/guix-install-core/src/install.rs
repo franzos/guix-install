@@ -16,6 +16,7 @@ const NONGUIX_KEY: &str = include_str!("../keys/substitutes.nonguix.org.pub");
 const GOFRANZ_KEY: &str = include_str!("../keys/substitutes.guix.gofranz.com.pub");
 
 const TARGET_DIR: &str = "/mnt";
+const NONGUIX_PULL_CHANNELS: &str = "/run/guix-install-channels.scm";
 
 /// Where the cow-store overlay is moved to before it is unmounted.
 const COW_STORE_DETACH_DIR: &str = "/remove";
@@ -118,7 +119,7 @@ impl InstallSession {
 
     /// Snapshots `/var/guix/db/db.sqlite` so it can be restored after the
     /// cow-store unmount. The daemon writes store-path entries during
-    /// `guix system init` that point at the overlay; once unmounted they'd
+    /// `guix pull` and `guix system init` that point at the overlay; once unmounted they'd
     /// reference paths that don't exist on the host's `/gnu/store`.
     fn save_db(&mut self) -> Result<()> {
         let db = Path::new(GUIX_DB_FILE);
@@ -753,7 +754,7 @@ fn authorize_substitute(name: &str, key: &str, ui: &dyn UserInterface) -> Result
 fn phase_pull(
     config: &SystemConfig,
     ui: &dyn UserInterface,
-    _session: &mut InstallSession,
+    session: &mut InstallSession,
     model: &ProgressModel,
 ) -> Result<()> {
     ui.info("Phase 7/8: Checking channel availability...");
@@ -772,17 +773,27 @@ fn phase_pull(
     }
 
     ui.info("  Running guix pull (this may take a while)...");
+    let channels = pull_channels_file(config)?;
+    // The cow-store is already mounted, so a failed pull leaves stale entries too.
+    session.save_db()?;
     // Pull is doing real work, so `guix system init` should start from the
     // pull/install band boundary rather than the cheap-phase prefix.
     model.mark_pull_ran();
-    crate::guix_ops::run_pull(
-        Path::new("/mnt/etc/guix/channels.scm"),
-        config.mode.substitute_urls(),
-        ui,
-        model,
-    )?;
+    crate::guix_ops::run_pull(channels, config.mode.substitute_urls(), ui, model)?;
 
     Ok(())
+}
+
+/// Nonguix has no channels.scm on the target (see [`phase_config`]), so its pull reads a temporary one.
+fn pull_channels_file(config: &SystemConfig) -> Result<&'static Path> {
+    if !matches!(config.mode, InstallMode::Nonguix) {
+        return Ok(Path::new("/mnt/etc/guix/channels.scm"));
+    }
+    let path = Path::new(NONGUIX_PULL_CHANNELS);
+    let channels = scheme::channels::render_channels(&config.mode)
+        .context("no channels to pull for nonguix mode")?;
+    std::fs::write(path, channels).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
 /// Tests whether the required channel modules are loadable from the daemon's Guix.
@@ -796,12 +807,11 @@ fn channels_available(config: &SystemConfig) -> bool {
     let test_module = match &config.mode {
         InstallMode::Guix => return true,
         InstallMode::Nonguix => "(use-modules (nongnu packages linux))",
-        InstallMode::Panther | InstallMode::Enterprise { .. } => {
-            "(use-modules (px system panther))"
-        }
+        InstallMode::Panther | InstallMode::Enterprise { .. } => "(use-modules (px system os))",
     };
 
-    exec::run_cmd_with_stdin(&["guix", "repl"], test_module).is_ok()
+    // Without a file argument, `guix repl` exits 0 even when the import fails.
+    exec::run_cmd_with_stdin(&["guix", "repl", "/dev/stdin"], test_module).is_ok()
 }
 
 fn phase_install(
@@ -812,7 +822,7 @@ fn phase_install(
 ) -> Result<()> {
     ui.info("Phase 8/8: Installing system (this will take a while)...");
 
-    // Snapshot guix-daemon's local DB; restored on Drop regardless of outcome.
+    // Keeps the snapshot from the pull, if there was one; restored on Drop.
     session.save_db()?;
 
     crate::guix_ops::run_system_init(

@@ -96,7 +96,7 @@ Common flags:
 | `--keyboard` | none | layout, e.g. `us`, `de` |
 | `--desktop` | none | `gnome`, `kde`, `xfce`, `mate`, `sway`, `i3`, `lxqt` |
 | `--swap` | `4096` MB | swap file size |
-| `--ssh-key` | none | dropped into the user's `authorized_keys` |
+| `--ssh-key` | none | public key for the primary user, written to `system.scm` |
 | `--config <ID>` | | implies `--mode enterprise` |
 | `--config-url` | `https://temp.pantherx.org/install` | enterprise base URL |
 | `--dry-run` | off | print scheme, do nothing |
