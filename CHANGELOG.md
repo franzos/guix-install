@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.23] - 2026-12-24
+
+### Fixed
+- Nonguix and PantherX installs failed on a plain Guix ISO.
+- Retrying after a failed channel update failed until reboot.
+- `--ssh-key` was ignored; the key now lets the primary user log in.
+- Nonguix installs lacked the Wi-Fi regulatory database.
+
 ## [0.1.22] - 2026-11-26
 
 ### Fixed
