@@ -10,11 +10,10 @@
 //! * The guix work fills the rest. If `guix pull` runs it takes `[PREP_END,
 //!   PULL_END]` and `guix system init` `[PULL_END, CEIL]`; if pull is a no-op
 //!   (channels already on the ISO) init takes the whole `[PREP_END, CEIL]`.
-//! * Inside a guix op, each [`Stage`] maps to a sub-band. Downloading and Building
-//!   are refined by real metrics (bytes / build counts) when guix reports totals;
-//!   otherwise the bar creeps *asymptotically* toward the sub-band ceiling, so it
-//!   always moves but never arrives — duration-agnostic (a 20-minute box and a
-//!   2-hour box both approach, never reach, the next milestone).
+//! * Inside a guix op, each [`Stage`] maps to a sub-band. Guix reports no totals,
+//!   so the bar creeps *asymptotically* toward the sub-band ceiling: it always
+//!   moves but never arrives — duration-agnostic (a 20-minute box and a 2-hour
+//!   box both approach, never reach, the next milestone).
 //!
 //! The bar is strictly monotonic and never exceeds [`CEIL`]; the final 100% is a
 //! completion-screen concern the frontends own, so a stalled or jittery guix
@@ -44,8 +43,8 @@ const PREP_END: f32 = 0.08;
 const PULL_END: f32 = 0.50;
 /// The bar never displays above this until the install truly completes.
 const CEIL: f32 = 0.99;
-/// Per-update asymptotic creep toward the current sub-band ceiling, for stages
-/// with no real metric. Small enough that even a long, chatty stage only nudges.
+/// Per-update asymptotic creep toward the current sub-band ceiling. Small enough
+/// that even a long, chatty stage only nudges.
 const CREEP_ALPHA: f32 = 0.03;
 
 /// Stateful, monotonic overall-progress accumulator shared across the whole
@@ -59,7 +58,7 @@ pub struct ProgressModel {
     /// Order of the stage seen on the last update, to reset creep on advance.
     /// `u8::MAX` means "no guix stage seen yet".
     stage_order: Cell<u8>,
-    /// Within-stage creep accumulator `[0, 1]` for metric-less stages.
+    /// Within-stage creep accumulator `[0, 1]`.
     creep: Cell<f32>,
 }
 
@@ -137,7 +136,7 @@ impl ProgressModel {
 
     /// The `(sub_lo, sub_hi, frac)` for the summary's current stage, where the
     /// stage occupies `[sub_lo, sub_hi]` of the phase band and `frac` is the
-    /// position within it (a real metric where guix gives one, else creep).
+    /// position within it.
     fn stage_subband(&self, s: &Summary) -> (f32, f32, f32) {
         let order = stage_order(s.stage);
         if order != self.stage_order.get() {
@@ -149,16 +148,8 @@ impl ProgressModel {
             Stage::Starting => (0.00, 0.03, self.creep_step()),
             Stage::ChannelUpdate => (0.00, 0.12, self.creep_step()),
             Stage::ComputingDeriv => (0.03, 0.15, self.creep_step()),
-            Stage::Downloading => {
-                let frac = metric_frac(s.bytes_downloaded, s.would_download_bytes)
-                    .unwrap_or_else(|| self.creep_step());
-                (0.12, 0.55, frac)
-            }
-            Stage::Building => {
-                let frac = count_frac(s.build_count_done, s.would_build_count)
-                    .unwrap_or_else(|| self.creep_step());
-                (0.55, 0.85, frac)
-            }
+            Stage::Downloading => (0.12, 0.55, self.creep_step()),
+            Stage::Building => (0.55, 0.85, self.creep_step()),
             Stage::Profile => (0.85, 0.98, self.creep_step()),
             // Done maps to the band ceiling (`frac == 1`); the frontend shows the
             // literal 100% on completion.
@@ -169,8 +160,8 @@ impl ProgressModel {
     }
 
     /// Advance the within-stage creep asymptotically toward 1.0 and return it.
-    /// `c += (1 - c) * ALPHA` approaches but never reaches 1, so a metric-less
-    /// stage keeps inching without ever completing its sub-band.
+    /// `c += (1 - c) * ALPHA` approaches but never reaches 1, so a stage
+    /// keeps inching without ever completing its sub-band.
     fn creep_step(&self) -> f32 {
         let next = {
             let c = self.creep.get();
@@ -178,21 +169,6 @@ impl ProgressModel {
         };
         self.creep.set(next);
         next
-    }
-}
-
-/// `done / total` as a fraction, or `None` when no positive total is known.
-fn metric_frac(done: u64, total: Option<u64>) -> Option<f32> {
-    match total {
-        Some(t) if t > 0 => Some((done as f32 / t as f32).clamp(0.0, 1.0)),
-        _ => None,
-    }
-}
-
-fn count_frac(done: usize, total: Option<usize>) -> Option<f32> {
-    match total {
-        Some(t) if t > 0 => Some((done as f32 / t as f32).clamp(0.0, 1.0)),
-        _ => None,
     }
 }
 
@@ -362,32 +338,9 @@ mod tests {
     }
 
     #[test]
-    fn downloading_tracks_real_bytes() {
-        let m = ProgressModel::new();
-        let mut s = Summary::new();
-        s.ingest(&ProgressEvent::WouldDownload {
-            bytes: 1000,
-            items: vec!["/gnu/store/x-foo".into()],
-        });
-        s.ingest(&ProgressEvent::SubstituteDownload {
-            item: "/gnu/store/x-foo".into(),
-            bytes_done: 0,
-            bytes_total: Some(1000),
-        });
-        let low = m.guix_update(Phase::Install, &s);
-        s.ingest(&ProgressEvent::SubstituteDownload {
-            item: "/gnu/store/x-foo".into(),
-            bytes_done: 900,
-            bytes_total: Some(1000),
-        });
-        let high = m.guix_update(Phase::Install, &s);
-        assert!(high > low, "bytes progress should advance the bar");
-    }
-
-    #[test]
     fn creep_approaches_but_never_reaches_subband_ceiling() {
         let m = ProgressModel::new();
-        // ComputingDeriv has no metric → pure creep, ceiling 0.15 of the band.
+        // ComputingDeriv has its ceiling at 0.15 of the band.
         let mut s = Summary::new();
         s.ingest(&line("Computing Guix derivation for 'x86_64-linux'..."));
         let mut last = 0.0;
@@ -404,18 +357,10 @@ mod tests {
     fn never_reaches_ceiling_before_done() {
         let m = ProgressModel::new();
         let mut s = Summary::new();
-        // Push through downloading + building fully complete by count/bytes.
-        s.ingest(&ProgressEvent::WouldDownload {
-            bytes: 100,
-            items: vec!["/gnu/store/x-foo".into()],
-        });
+        // Everything that started has finished.
         s.ingest(&ProgressEvent::SubstituteDownloadDone {
             item: "/gnu/store/x-foo".into(),
             bytes_total: Some(100),
-        });
-        s.ingest(&ProgressEvent::WouldBuild {
-            bytes: 0,
-            items: vec!["/gnu/store/a-foo.drv".into()],
         });
         s.ingest(&ProgressEvent::BuildStart {
             drv: "/gnu/store/a-foo.drv".into(),

@@ -14,7 +14,8 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use libguix::progress::{BuildStatus, Failure, Summary};
-use libguix::{BuildOptions, Guix, InitOptions, Privilege, SystemPullOptions};
+use libguix::{BuildOptions, Guix, InitOptions, Privilege, ProgressEvent, SystemPullOptions};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::progress::{self, Phase, ProgressModel};
 use crate::ui::UserInterface;
@@ -26,6 +27,59 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .context("failed to build tokio runtime for guix op")
+}
+
+/// guix was stopped because the installer received this signal.
+#[derive(Debug)]
+struct Interrupted(i32);
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "interrupted by signal {}", self.0)
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Ignored signals stay ignored, as under `nohup` or in a background job.
+fn is_ignored(kind: SignalKind) -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+            u64::from_str_radix(mask.trim(), 16).ok()
+        })
+        .is_some_and(|mask| mask & (1 << (kind.as_raw_value() - 1)) != 0)
+}
+
+/// guix runs in its own session, so a Ctrl-C or a lost terminal only reaches the
+/// installer.
+fn listen(kind: SignalKind) -> Option<Signal> {
+    if is_ignored(kind) {
+        return None;
+    }
+    signal(kind).ok()
+}
+
+async fn received(listener: &mut Option<Signal>) {
+    match listener {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Exits like the signal's default action would, leaving mounts and resume state
+/// as they are.
+fn exit_if_interrupted(result: Result<()>) -> Result<()> {
+    if let Err(e) = &result
+        && let Some(Interrupted(signum)) = e.downcast_ref()
+    {
+        crate::installer_log::write_line("guix:", &e.to_string());
+        std::process::exit(128 + signum);
+    }
+    result
 }
 
 /// Renders a `Failure` (or bare exit) into a one-line context string.
@@ -52,7 +106,7 @@ pub fn run_pull(
     model: &ProgressModel,
 ) -> Result<()> {
     let rt = runtime()?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let guix = Guix::discover()
             .await
             .context("could not locate the guix binary")?;
@@ -73,7 +127,8 @@ pub fn run_pull(
             .map_err(|e| anyhow!("failed to start guix pull: {e}"))?;
 
         drive(op, Phase::Pull, "guix pull", ui, model).await
-    })
+    });
+    exit_if_interrupted(result)
 }
 
 /// Runs `guix system init <config> <target>` as root, streaming progress.
@@ -88,7 +143,7 @@ pub fn run_system_init(
     model: &ProgressModel,
 ) -> Result<()> {
     let rt = runtime()?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let guix = Guix::discover()
             .await
             .context("could not locate the guix binary")?;
@@ -109,7 +164,8 @@ pub fn run_system_init(
             .map_err(|e| anyhow!("failed to start guix system init: {e}"))?;
 
         drive(op, Phase::Install, "guix system init", ui, model).await
-    })
+    });
+    exit_if_interrupted(result)
 }
 
 /// Emits one unified progress update: the monotonic milestone percentage and
@@ -121,7 +177,8 @@ fn emit_progress(model: &ProgressModel, phase: Phase, summary: &Summary, ui: &dy
 }
 
 /// Consumes the op's event stream, folding batches into a `Summary` and
-/// reporting progress. Bails with the captured failure on a non-zero exit.
+/// reporting progress. Bails with the captured failure on a non-zero exit, and
+/// with [`Interrupted`] once guix is stopped after a signal.
 async fn drive(
     mut op: libguix::Operation,
     phase: Phase,
@@ -144,21 +201,42 @@ async fn drive(
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(1));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut sigint = listen(SignalKind::interrupt());
+    let mut sighup = listen(SignalKind::hangup());
+
     loop {
         tokio::select! {
+            signum = async {
+                tokio::select! {
+                    () = received(&mut sigint) => SignalKind::interrupt().as_raw_value(),
+                    () = received(&mut sighup) => SignalKind::hangup().as_raw_value(),
+                }
+            } => {
+                if let Some(cancel) = op.take_cancel() {
+                    let _ = cancel.cancel().await;
+                }
+                return Err(Interrupted(signum).into());
+            }
             maybe_batch = op.events_mut().next() => {
                 let Some(batch) = maybe_batch else { break };
                 for evt in &batch {
-                    if let libguix::ProgressEvent::ExitSummary { code, .. } = evt {
+                    if let ProgressEvent::ExitSummary { code, .. } = evt {
                         exit_code = Some(*code);
                     }
                     // Surface guix's native output for context: redraw (`\r`)
                     // lines render in place, complete lines scroll. Only the
                     // complete lines go to the log file (redraws are transient).
-                    if let libguix::ProgressEvent::Line { text, redraw, .. } = evt {
+                    let output = match evt {
+                        ProgressEvent::Line { text, redraw, .. } => Some((text.clone(), *redraw)),
+                        ProgressEvent::BuildStart { drv } => {
+                            Some((format!("building {drv}..."), false))
+                        }
+                        _ => None,
+                    };
+                    if let Some((text, redraw)) = output {
                         let trimmed = text.trim_end_matches(['\r', '\n']);
                         if !trimmed.is_empty() {
-                            ui.guix_output(trimmed, *redraw);
+                            ui.guix_output(trimmed, redraw);
                             if !redraw {
                                 crate::installer_log::write_line("guix:", trimmed);
                                 recent.push_back(trimmed.to_string());
@@ -229,4 +307,83 @@ async fn drive(
     ));
 
     bail!("{}", screen)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    // A raised signal reaches every running `drive` in the process.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[derive(Default)]
+    struct Recorder {
+        lines: RefCell<Vec<String>>,
+        interrupt_on_output: bool,
+    }
+
+    impl UserInterface for Recorder {
+        fn select(&mut self, _: &str, _: &[&str], _: usize) -> Result<usize> {
+            unreachable!()
+        }
+        fn input(&mut self, _: &str, _: &str) -> Result<String> {
+            unreachable!()
+        }
+        fn password(&mut self, _: &str) -> Result<zeroize::Zeroizing<String>> {
+            unreachable!()
+        }
+        fn confirm(&mut self, _: &str, _: bool) -> Result<bool> {
+            unreachable!()
+        }
+        fn info(&self, _: &str) {}
+        fn warn(&self, _: &str) {}
+        fn error(&self, _: &str) {}
+        fn progress(&self, _: &str, _: Option<f32>) {}
+        fn guix_output(&self, line: &str, _: bool) {
+            self.lines.borrow_mut().push(line.to_owned());
+            if self.interrupt_on_output {
+                rustix::process::kill_process(
+                    rustix::process::getpid(),
+                    rustix::process::Signal::Int,
+                )
+                .expect("raise SIGINT");
+            }
+        }
+    }
+
+    fn drive_sh(script: &str, ui: &Recorder) -> Result<()> {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        runtime()?.block_on(async {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", script]);
+            let op = libguix::__test_support::operation_from_command(cmd)?;
+            drive(op, Phase::Install, "guix", ui, &ProgressModel::new()).await
+        })
+    }
+
+    #[test]
+    fn started_builds_are_shown() {
+        let ui = Recorder::default();
+        drive_sh("echo 'building /gnu/store/abc-foo.drv...' >&2", &ui).expect("exit 0");
+        assert_eq!(*ui.lines.borrow(), ["building /gnu/store/abc-foo.drv..."]);
+    }
+
+    #[test]
+    fn interrupt_stops_guix() {
+        if is_ignored(SignalKind::interrupt()) {
+            return;
+        }
+        let ui = Recorder {
+            interrupt_on_output: true,
+            ..Recorder::default()
+        };
+        let err = drive_sh("echo $$; exec sleep 30", &ui).expect_err("interrupted");
+        assert_eq!(err.to_string(), "interrupted by signal 2");
+        let pid = &ui.lines.borrow()[0];
+        assert!(!Path::new("/proc").join(pid).exists(), "guix still runs");
+    }
 }

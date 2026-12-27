@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 guix-install-core = { path = "../guix-install-core" }
-libguix = { version = "0.1.7", default-features = false }
+libguix = { version = "0.2", default-features = false }
 anyhow.workspace = true
 zeroize.workspace = true
 iced = { version = "0.14", features = ["svg", "tokio"] }
