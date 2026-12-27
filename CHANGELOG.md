@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.24] - 2026-12-27
+
+### Changed
+- Progress names the package being built and no longer sits at 10%.
+- Updated to libguix 0.2.
+
 ## [0.1.23] - 2026-12-24
 
 ### Fixed
