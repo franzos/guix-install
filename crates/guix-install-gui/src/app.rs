@@ -1141,7 +1141,7 @@ impl State {
         let body = text("Guix System has been installed. You can reboot now.")
             .size(16)
             .color(styles::TEXT);
-        let hint = text("Remove the install medium first.")
+        let hint = text("Remove the install medium once the screen goes dark.")
             .size(13)
             .color(styles::MUTED);
 
