@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.25] - 2026-12-28
+
+### Fixed
+- Enter and Next answer what is highlighted on Yes/No questions.
+- Final screen no longer asks to remove the medium before rebooting.
+
 ## [0.1.24] - 2026-12-27
 
 ### Changed
