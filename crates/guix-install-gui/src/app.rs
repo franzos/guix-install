@@ -94,7 +94,7 @@ enum Active {
     },
     Confirm {
         prompt: String,
-        default: bool,
+        selected: bool,
     },
     Edit {
         title: String,
@@ -364,6 +364,8 @@ impl State {
                     reboot();
                     Task::none()
                 }
+                // The About panel covers the prompt.
+                _ if self.about => Task::none(),
                 // The editor owns Enter (newline); never auto-submit there.
                 _ if matches!(self.active, Active::Edit { .. }) => Task::none(),
                 Named::ArrowUp if matches!(self.active, Active::Select { .. }) => {
@@ -374,6 +376,12 @@ impl State {
                 }
                 Named::Enter if matches!(self.active, Active::Select { .. }) => self.submit(),
                 Named::Enter if matches!(self.active, Active::Confirm { .. }) => self.submit(),
+                Named::ArrowUp | Named::ArrowDown | Named::ArrowLeft | Named::ArrowRight => {
+                    if let Active::Confirm { selected, .. } = &mut self.active {
+                        *selected = !*selected;
+                    }
+                    Task::none()
+                }
                 _ => Task::none(),
             },
             Message::Next => self.submit(),
@@ -479,7 +487,7 @@ impl State {
             Active::Input { value, .. } | Active::Password { value, .. } => {
                 Some(PromptResponse::Text(value.clone()))
             }
-            Active::Confirm { default, .. } => Some(PromptResponse::Bool(*default)),
+            Active::Confirm { selected, .. } => Some(PromptResponse::Bool(*selected)),
             Active::Edit { .. } | Active::None => None,
         };
         if let Some(r) = response {
@@ -523,9 +531,10 @@ impl State {
                         value: String::new(),
                         revealed: false,
                     },
-                    PromptRequest::Confirm { prompt, default } => {
-                        Active::Confirm { prompt, default }
-                    }
+                    PromptRequest::Confirm { prompt, default } => Active::Confirm {
+                        prompt,
+                        selected: default,
+                    },
                     PromptRequest::Edit { title, initial } => Active::Edit {
                         title,
                         content: text_editor::Content::with_text(&initial),
@@ -810,21 +819,22 @@ impl State {
                     .on_press(Message::ToggleReveal);
                 (prompt.clone(), column![field, toggle].spacing(8).into())
             }
-            Active::Confirm { prompt, default } => {
-                let yes = button(text("Yes"))
-                    .padding([8, 20])
-                    .style(styles::btn_primary)
-                    .on_press(Message::Confirm(true));
-                let no = button(text("No"))
-                    .padding([8, 20])
-                    .style(styles::btn_secondary)
-                    .on_press(Message::Confirm(false));
-                let hint = text(format!("Default: {}", if *default { "Yes" } else { "No" }))
-                    .size(12)
-                    .color(styles::MUTED);
+            Active::Confirm { prompt, selected } => {
+                let answer = |label, value| {
+                    button(text(label))
+                        .padding([8, 20])
+                        .style(if value == *selected {
+                            styles::btn_primary
+                        } else {
+                            styles::btn_secondary
+                        })
+                        .on_press(Message::Confirm(value))
+                };
                 (
                     prompt.clone(),
-                    column![row![yes, no].spacing(8), hint].spacing(10).into(),
+                    row![answer("Yes", true), answer("No", false)]
+                        .spacing(8)
+                        .into(),
                 )
             }
             // Handled earlier by `view_editor`; unreachable here.
@@ -1421,7 +1431,11 @@ fn key_message(event: KeyEvent) -> Option<Message> {
         KeyEvent::KeyPressed {
             key: Key::Named(named),
             ..
-        } if matches!(named, Named::ArrowUp | Named::ArrowDown | Named::Enter) => {
+        } if matches!(
+            named,
+            Named::ArrowUp | Named::ArrowDown | Named::ArrowLeft | Named::ArrowRight | Named::Enter
+        ) =>
+        {
             Some(Message::Key(named))
         }
         _ => None,
@@ -1632,4 +1646,163 @@ fn drain(data: &SubData) -> impl stream::Stream<Item = UiEvent> + use<> {
             None => Some((UiEvent::Finished, None)),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, channel};
+
+    use iced::futures::channel::mpsc::unbounded;
+    use iced::keyboard::key::{NativeCode, Physical};
+    use iced::keyboard::{Location, Modifiers};
+
+    use super::*;
+
+    const ARROWS: [Named; 4] = [
+        Named::ArrowUp,
+        Named::ArrowDown,
+        Named::ArrowLeft,
+        Named::ArrowRight,
+    ];
+
+    // Enter reboots the host when `finished` and `install` are set: leave both alone.
+    fn prompted(request: PromptRequest) -> (State, Receiver<PromptResponse>) {
+        let (to_worker, answers) = channel();
+        let (_, events) = unbounded();
+        let (retry, _) = channel();
+        let (mut state, _) = State::new(to_worker, events, retry, true);
+        state.welcome = false;
+        let _ = state.update(Message::Event(UiEvent::Prompt(request)));
+        (state, answers)
+    }
+
+    fn confirm(default: bool) -> (State, Receiver<PromptResponse>) {
+        prompted(PromptRequest::Confirm {
+            prompt: "Encrypt the disk?".to_string(),
+            default,
+        })
+    }
+
+    fn press(state: &mut State, named: Named) {
+        let event = KeyEvent::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        if let Some(message) = key_message(event) {
+            let _ = state.update(message);
+        }
+    }
+
+    fn sent_bool(answers: &Receiver<PromptResponse>) -> bool {
+        let sent: Vec<_> = answers.try_iter().collect();
+        match sent[..] {
+            [PromptResponse::Bool(value)] => value,
+            _ => panic!("expected one yes/no answer, got {sent:?}"),
+        }
+    }
+
+    #[test]
+    fn enter_and_next_send_the_default() {
+        for default in [true, false] {
+            let (mut state, answers) = confirm(default);
+            press(&mut state, Named::Enter);
+            assert_eq!(sent_bool(&answers), default, "Enter");
+
+            let (mut state, answers) = confirm(default);
+            let _ = state.update(Message::Next);
+            assert_eq!(sent_bool(&answers), default, "Next");
+        }
+    }
+
+    #[test]
+    fn up_flips_the_answer() {
+        assert_arrow_flips(Named::ArrowUp);
+    }
+
+    #[test]
+    fn down_flips_the_answer() {
+        assert_arrow_flips(Named::ArrowDown);
+    }
+
+    #[test]
+    fn left_flips_the_answer() {
+        assert_arrow_flips(Named::ArrowLeft);
+    }
+
+    #[test]
+    fn right_flips_the_answer() {
+        assert_arrow_flips(Named::ArrowRight);
+    }
+
+    fn assert_arrow_flips(arrow: Named) {
+        for default in [true, false] {
+            let (mut state, answers) = confirm(default);
+            press(&mut state, arrow);
+            press(&mut state, Named::Enter);
+            assert_eq!(sent_bool(&answers), !default, "default {default}");
+        }
+    }
+
+    #[test]
+    fn click_sends_its_own_value() {
+        for default in [true, false] {
+            for clicked in [true, false] {
+                let (mut state, answers) = confirm(default);
+                let _ = state.update(Message::Confirm(clicked));
+                assert_eq!(sent_bool(&answers), clicked, "default {default}");
+
+                for arrow in ARROWS {
+                    let (mut state, answers) = confirm(default);
+                    press(&mut state, arrow);
+                    let _ = state.update(Message::Confirm(clicked));
+                    assert_eq!(sent_bool(&answers), clicked, "{arrow:?}, default {default}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn about_panel_keeps_keys_from_the_prompt() {
+        let (mut state, answers) = confirm(false);
+        let _ = state.update(Message::ToggleAbout);
+        press(&mut state, Named::ArrowRight);
+        press(&mut state, Named::Enter);
+        assert_eq!(answers.try_iter().count(), 0);
+
+        let _ = state.update(Message::ToggleAbout);
+        press(&mut state, Named::Enter);
+        assert!(!sent_bool(&answers));
+    }
+
+    #[test]
+    fn left_and_right_leave_other_prompts_alone() {
+        for arrow in [Named::ArrowLeft, Named::ArrowRight] {
+            let (mut state, answers) = prompted(PromptRequest::Select {
+                prompt: "Disk".to_string(),
+                options: ["sda", "sdb", "sdc"].map(String::from).to_vec(),
+                default: 1,
+            });
+            press(&mut state, arrow);
+            let _ = state.update(Message::Next);
+            let sent: Vec<_> = answers.try_iter().collect();
+            assert!(matches!(sent[..], [PromptResponse::Index(1)]), "{sent:?}");
+
+            let (mut state, answers) = prompted(PromptRequest::Input {
+                prompt: "Hostname".to_string(),
+                default: "guix".to_string(),
+            });
+            press(&mut state, arrow);
+            let _ = state.update(Message::Next);
+            let sent: Vec<_> = answers.try_iter().collect();
+            assert!(
+                matches!(&sent[..], [PromptResponse::Text(value)] if value == "guix"),
+                "{sent:?}"
+            );
+        }
+    }
 }
